@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/ioutil"
 	"log"
-	"net/http"
 	"time"
 
 	credentials "cloud.google.com/go/iam/credentials/apiv1"
@@ -70,6 +69,7 @@ func getGoogleAccessToken(ctx context.Context) (string, int64, error) {
 }
 
 func main() {
+	// Set up Kafka consumer (unchanged)
 	config := &kafka.ConfigMap{
 		"bootstrap.servers": bootstrapServers,
 		"group.id":          groupID,
@@ -84,8 +84,8 @@ func main() {
 		log.Fatalf("Failed to create consumer: %v", err)
 	}
 
-	// Set OAuthBearer token refresh handler
-	log.Println("Fetching OAuthBearer token...")
+	// Set OAuthBearer token refresh handler for consumer
+	log.Println("Fetching OAuthBearer token for consumer...")
 	token, expiry, err := getGoogleAccessToken(context.Background())
 	if err != nil {
 		log.Fatalf("Failed to get OAuthBearer token: %v", err)
@@ -97,28 +97,13 @@ func main() {
 		Expiration: time.Unix(expiry, 0),
 	})
 
-	go startProducerAPI()
-
 	log.Println("Subscribing to topic...")
 	err = c.SubscribeTopics([]string{topic}, nil)
 	if err != nil {
 		log.Fatalf("Failed to subscribe to topic: %v", err)
 	}
 
-	run := true
-	for run {
-		msg, err := c.ReadMessage(5 * time.Second)
-		if err == nil {
-			fmt.Printf("Message on %s: %s\n", msg.TopicPartition, string(msg.Value))
-		} else if kafkaErr, ok := err.(kafka.Error); !ok || kafkaErr.Code() != kafka.ErrTimedOut {
-			fmt.Printf("Consumer error: %v (%v)\n", err, msg)
-		}
-	}
-
-	c.Close()
-}
-
-func startProducerAPI() {
+	// Set up Kafka producer
 	producer, err := kafka.NewProducer(&kafka.ConfigMap{
 		"bootstrap.servers": bootstrapServers,
 		"security.protocol": "SASL_SSL",
@@ -131,51 +116,57 @@ func startProducerAPI() {
 
 	// Set OAuthBearer token for producer
 	log.Println("Fetching OAuthBearer token for producer...")
-	token, expiry, err := getGoogleAccessToken(context.Background())
+	prodToken, prodExpiry, err := getGoogleAccessToken(context.Background())
 	if err != nil {
 		log.Fatalf("Failed to get OAuthBearer token for producer: %v", err)
 	}
 	producer.SetOAuthBearerToken(kafka.OAuthBearerToken{
-		TokenValue: token,
-		Expiration: time.Unix(expiry, 0),
+		TokenValue: prodToken,
+		Expiration: time.Unix(prodExpiry, 0),
 	})
 
-	http.HandleFunc("/produce", func(w http.ResponseWriter, r *http.Request) {
-		// Generate a random ID
-		b := make([]byte, 8)
-		_, _ = rand.Read(b)
-		randomID := hex.EncodeToString(b)
-		dummyEvent := map[string]interface{}{
-			"id":        randomID,
-			"message":   "Hello from API!->" + randomID,
-			"timestamp": time.Now().Format(time.RFC3339),
+	// Start a goroutine to publish a dummy event every 5 seconds
+	go func() {
+		for {
+			b := make([]byte, 8)
+			_, _ = rand.Read(b)
+			randomID := hex.EncodeToString(b)
+			dummyEvent := map[string]interface{}{
+				"id":        randomID,
+				"message":   "Hello from Go producer!->" + randomID,
+				"timestamp": time.Now().Format(time.RFC3339),
+			}
+			value, _ := json.Marshal(dummyEvent)
+			msg := &kafka.Message{
+				TopicPartition: kafka.TopicPartition{Topic: &topic, Partition: kafka.PartitionAny},
+				Value:          value,
+			}
+			err := producer.Produce(msg, nil)
+			if err != nil {
+				log.Printf("Failed to produce message: %v", err)
+			} else {
+				e := <-producer.Events()
+				m, ok := e.(*kafka.Message)
+				if ok && m.TopicPartition.Error == nil {
+					log.Printf("Produced message to %v [%d] at offset %v", *m.TopicPartition.Topic, m.TopicPartition.Partition, m.TopicPartition.Offset)
+				} else if ok {
+					log.Printf("Delivery failed: %v", m.TopicPartition.Error)
+				}
+			}
+			time.Sleep(5 * time.Second)
 		}
-		value, _ := json.Marshal(dummyEvent)
-		msg := &kafka.Message{
-			TopicPartition: kafka.TopicPartition{Topic: &topic, Partition: kafka.PartitionAny},
-			Value:          value,
-		}
-		err := producer.Produce(msg, nil)
-		if err != nil {
-			log.Printf("Failed to produce message: %v", err)
-			http.Error(w, "Failed to produce message", http.StatusInternalServerError)
-			return
-		}
-		// Wait for delivery report
-		e := <-producer.Events()
-		m, ok := e.(*kafka.Message)
-		if ok && m.TopicPartition.Error == nil {
-			log.Printf("Produced message to %v [%d] at offset %v", *m.TopicPartition.Topic, m.TopicPartition.Partition, m.TopicPartition.Offset)
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte("Produced dummy event successfully"))
-		} else {
-			log.Printf("Delivery failed: %v", m.TopicPartition.Error)
-			http.Error(w, "Delivery failed", http.StatusInternalServerError)
-		}
-	})
+	}()
 
-	log.Println("Producer API listening on :8080 (POST /produce)")
-	if err := http.ListenAndServe(":8080", nil); err != nil {
-		log.Fatalf("HTTP server error: %v", err)
+	// Consumer loop (unchanged)
+	run := true
+	for run {
+		msg, err := c.ReadMessage(5 * time.Second)
+		if err == nil {
+			fmt.Printf("Message on %s: %s\n", msg.TopicPartition, string(msg.Value))
+		} else if kafkaErr, ok := err.(kafka.Error); !ok || kafkaErr.Code() != kafka.ErrTimedOut {
+			fmt.Printf("Consumer error: %v (%v)\n", err, msg)
+		}
 	}
+
+	c.Close()
 }
